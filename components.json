@@ -1,0 +1,172 @@
+// Локальное резервное копирование в папку на устройстве пользователя.
+//
+// Работает через File System Access API (window.showDirectoryPicker),
+// который поддерживается в Chrome / Edge / Opera и других Chromium-браузерах.
+// В Safari и Firefox этот API отсутствует - это ограничение браузера,
+// а не приложения, поэтому мы аккуратно это определяем и сообщаем пользователю.
+//
+// Идея: пользователь один раз выбирает папку на своём устройстве. Мы
+// запоминаем "хэндл" этой папки в IndexedDB (сам хэндл нельзя положить в
+// localStorage, но можно сохранить структурированным клоном в IndexedDB).
+// После этого при каждом новом сообщении/чате мы дозаписываем JSON-файлы
+// и вложения (фото, голосовые) в эту папку - без повторного диалога выбора,
+// пока пользователь явно не отзовёт разрешение в браузере.
+
+const DB_NAME = "imessing-backup";
+const STORE_NAME = "handles";
+const HANDLE_KEY = "backup-folder";
+
+type FSDirectoryHandle = FileSystemDirectoryHandle;
+
+function openIdb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore(STORE_NAME);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGet<T>(key: string): Promise<T | undefined> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const req = tx.objectStore(STORE_NAME).get(key);
+    req.onsuccess = () => resolve(req.result as T | undefined);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSet(key: string, value: unknown): Promise<void> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDelete(key: string): Promise<void> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export function isBackupSupported(): boolean {
+  return typeof window !== "undefined" && "showDirectoryPicker" in window;
+}
+
+/** Открывает системный диалог выбора папки и запоминает её для автосохранения. */
+export async function chooseBackupFolder(): Promise<FSDirectoryHandle | null> {
+  if (!isBackupSupported()) return null;
+  // @ts-expect-error - showDirectoryPicker не типизирован в стандартном lib.dom
+  const handle: FSDirectoryHandle = await window.showDirectoryPicker({
+    id: "imessing-backup",
+    mode: "readwrite",
+  });
+  await idbSet(HANDLE_KEY, handle);
+  return handle;
+}
+
+export async function getStoredBackupFolder(): Promise<FSDirectoryHandle | null> {
+  if (!isBackupSupported()) return null;
+  try {
+    const handle = await idbGet<FSDirectoryHandle>(HANDLE_KEY);
+    return handle ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function forgetBackupFolder(): Promise<void> {
+  await idbDelete(HANDLE_KEY);
+}
+
+/**
+ * Проверяет/запрашивает разрешение на уже сохранённый хэндл папки.
+ * Если разрешение раньше уже было выдано, браузер обычно возвращает
+ * "granted" без повторного диалога - это и даёт "автоматическое" сохранение.
+ */
+export async function ensurePermission(handle: FSDirectoryHandle): Promise<boolean> {
+  // @ts-expect-error - queryPermission/requestPermission не в стандартных типах
+  const query = await handle.queryPermission({ mode: "readwrite" });
+  if (query === "granted") return true;
+  // @ts-expect-error
+  const request = await handle.requestPermission({ mode: "readwrite" });
+  return request === "granted";
+}
+
+async function writeFile(dir: FSDirectoryHandle, path: string[], data: Blob | string) {
+  let current = dir;
+  for (let i = 0; i < path.length - 1; i++) {
+    current = await current.getDirectoryHandle(path[i], { create: true });
+  }
+  const fileHandle = await current.getFileHandle(path[path.length - 1], { create: true });
+  // @ts-expect-error - createWritable из File System Access API
+  const writable = await fileHandle.createWritable();
+  await writable.write(data);
+  await writable.close();
+}
+
+export type BackupChat = {
+  id: number;
+  name: string | null;
+  type: string;
+  updatedAt: string | Date;
+};
+
+export type BackupMessage = {
+  id: number;
+  chatId: number;
+  senderId: number;
+  senderName: string;
+  type: string;
+  content: string | null;
+  fileUrl: string | null;
+  fileName: string | null;
+  createdAt: string | Date;
+};
+
+/**
+ * Сохраняет список чатов и сообщений в выбранную папку в виде читаемых
+ * JSON-файлов, плюс скачивает вложения (фото/голосовые/файлы) рядом.
+ * Вызывается в фоне после каждого обновления чатов - без взаимодействия
+ * пользователя, кроме самого первого выбора папки.
+ */
+export async function backupChatToFolder(
+  handle: FSDirectoryHandle,
+  chat: BackupChat,
+  messages: BackupMessage[],
+): Promise<void> {
+  const chatsDir = await handle.getDirectoryHandle("chats", { create: true });
+  const safeName = `chat_${chat.id}`;
+  const chatDir = await chatsDir.getDirectoryHandle(safeName, { create: true });
+
+  await writeFile(chatDir, ["messages.json"], JSON.stringify({ chat, messages }, null, 2));
+
+  const filesDir = await chatDir.getDirectoryHandle("files", { create: true });
+  for (const msg of messages) {
+    if (!msg.fileUrl) continue;
+    const name = msg.fileName || msg.fileUrl.split("/").pop() || `file-${msg.id}`;
+    try {
+      const existing = await filesDir
+        .getFileHandle(name)
+        .then(() => true)
+        .catch(() => false);
+      if (existing) continue; // уже сохранено раньше, не скачиваем повторно
+      const res = await fetch(msg.fileUrl);
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      await writeFile(filesDir, [name], blob);
+    } catch {
+      // сеть недоступна / файл удалён - пропускаем, попробуем в следующий раз
+    }
+  }
+}

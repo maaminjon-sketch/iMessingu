@@ -1,0 +1,194 @@
+import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import type { HttpBindings } from "@hono/node-server";
+import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { appRouter } from "./router";
+import { createContext } from "./context";
+import { env } from "./lib/env";
+import { getUserFromToken } from "./lib/auth";
+import { parseCookie, SESSION_COOKIE_NAME } from "./lib/cookies";
+
+const app = new Hono<{ Bindings: HttpBindings }>();
+
+app.use(bodyLimit({ maxSize: 50 * 1024 * 1024 }));
+
+// Простая защита от подбора пароля: не более 10 попыток входа/регистрации
+// за 5 минут с одного IP. Для настоящего масштабирования на несколько
+// инстансов лучше вынести счётчик в Redis, но для одного сервиса на Railway
+// этого достаточно как базовый барьер.
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const RATE_LIMIT_MAX = 10;
+
+app.use("/api/trpc/*", async (c, next) => {
+  const path = c.req.path;
+  if (path.includes("auth.login") || path.includes("auth.register")) {
+    const ip =
+      c.req.header("x-forwarded-for")?.split(",")[0].trim() ||
+      c.req.header("x-real-ip") ||
+      "unknown";
+    const now = Date.now();
+    const entry = authAttempts.get(ip);
+    if (!entry || now > entry.resetAt) {
+      authAttempts.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    } else {
+      entry.count += 1;
+      if (entry.count > RATE_LIMIT_MAX) {
+        return c.json({ error: "Слишком много попыток. Попробуйте позже." }, 429);
+      }
+    }
+  }
+  await next();
+});
+
+app.use("/api/trpc/*", async (c) => {
+  return fetchRequestHandler({
+    endpoint: "/api/trpc",
+    req: c.req.raw,
+    router: appRouter,
+    createContext,
+  });
+});
+
+// Only these extensions are ever accepted/served - blocks executable and
+// markup file types (html, svg, js, php, etc.) that could be used for
+// stored XSS or to trick a browser into rendering something dangerous.
+const ALLOWED_EXTENSIONS: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  gif: "image/gif",
+  webp: "image/webp",
+  mp3: "audio/mpeg",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  webm: "audio/webm",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  pdf: "application/pdf",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  txt: "text/plain",
+  zip: "application/zip",
+};
+
+async function requireUser(c: { req: { header: (name: string) => string | undefined } }) {
+  const authHeader = c.req.header("authorization");
+  const token =
+    (authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null) ??
+    parseCookie(c.req.header("cookie") ?? null, SESSION_COOKIE_NAME);
+  if (!token) return null;
+  try {
+    return await getUserFromToken(token);
+  } catch {
+    return null;
+  }
+}
+
+// File upload endpoint - requires a valid session, only whitelisted file
+// types are accepted, filenames are fully server-generated (never derived
+// from user input) to prevent path traversal.
+app.post("/api/upload", async (c) => {
+  const user = await requireUser(c);
+  if (!user) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  try {
+    const formData = await c.req.formData();
+    const file = formData.get("file") as File;
+
+    if (!file) {
+      return c.json({ error: "No file provided" }, 400);
+    }
+
+    const maxSize = 50 * 1024 * 1024; // 50MB
+    if (file.size > maxSize) {
+      return c.json({ error: "File too large" }, 413);
+    }
+
+    const rawExt = (file.name.split(".").pop() || "").toLowerCase();
+    if (!ALLOWED_EXTENSIONS[rawExt]) {
+      return c.json({ error: "File type not allowed" }, 415);
+    }
+
+    // Fully generated filename - user input never touches the filesystem path
+    const timestamp = Date.now();
+    const random = Math.random().toString(36).substring(2, 10);
+    const filename = `${timestamp}-${random}.${rawExt}`;
+
+    const fs = await import("fs/promises");
+    const path = await import("path");
+    const uploadsDir = path.join(process.cwd(), "uploads");
+
+    try {
+      await fs.mkdir(uploadsDir, { recursive: true });
+    } catch {
+      // Directory might already exist
+    }
+
+    const filePath = path.join(uploadsDir, filename);
+    const buffer = Buffer.from(await file.arrayBuffer());
+    await fs.writeFile(filePath, buffer);
+
+    return c.json({
+      url: `/uploads/${filename}`,
+      name: file.name,
+      size: file.size,
+      type: file.type,
+    });
+  } catch (error) {
+    console.error("Upload error:", error);
+    return c.json({ error: "Upload failed" }, 500);
+  }
+});
+
+// Serve uploaded files - requires a valid session (chat attachments are
+// private to the app's users), and only ever reads a single generated
+// filename with no path separators, so path traversal is not possible.
+app.use("/uploads/*", async (c) => {
+  const user = await requireUser(c);
+  if (!user) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const path = await import("path");
+  const fs = await import("fs/promises");
+  const filepath = c.req.path;
+  const filename = path.basename(filepath.replace("/uploads/", ""));
+
+  const ext = filename.split(".").pop()?.toLowerCase() || "";
+  const contentType = ALLOWED_EXTENSIONS[ext];
+  if (!contentType) {
+    return c.json({ error: "File not found" }, 404);
+  }
+
+  const uploadsDir = path.join(process.cwd(), "uploads");
+  const fullPath = path.join(uploadsDir, filename);
+
+  try {
+    const file = await fs.readFile(fullPath);
+    return new Response(file, {
+      headers: { "Content-Type": contentType },
+    });
+  } catch {
+    return c.json({ error: "File not found" }, 404);
+  }
+});
+
+app.all("/api/*", (c) => c.json({ error: "Not Found" }, 404));
+
+export default app;
+
+if (env.isProduction) {
+  const { serve } = await import("@hono/node-server");
+  const { serveStaticFiles } = await import("./lib/vite");
+  serveStaticFiles(app);
+
+  const port = parseInt(process.env.PORT || "3000");
+  serve({ fetch: app.fetch, port }, () => {
+    console.log(`Server running on http://localhost:${port}/`);
+  });
+}

@@ -1,0 +1,21 @@
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: imessing
+      MYSQL_DATABASE: imessing
+      MYSQL_USER: imessing
+      MYSQL_PASSWORD: imessing
+    ports:
+      - "3306:3306"
+    volumes:
+      - imessing_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-pimessing"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  imessing_db_data:
